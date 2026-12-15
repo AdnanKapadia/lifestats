@@ -1,6 +1,6 @@
 ---
 name: lifestats
-description: Read and write the user's lifestats food & fitness tracker (meals, weight, workouts, steps, and any custom event types they track). Use when the user wants to log something they ate or did, asks what they ate or logged on a given day, asks about calories/macros/weight/steps trends, or asks what they are currently tracking. Also use for correcting or deleting a previously logged entry.
+description: Read and write the user's lifestats food & fitness tracker (meals, weight, workouts, steps, custom foods, and any custom event types they track). Use when the user wants to log something they ate or did, look up a food's nutrition, save or edit a custom food, asks what they ate or logged on a given day, asks about calories/macros/weight/steps trends, or asks what they are currently tracking. Also use for correcting or deleting a previously logged entry.
 ---
 
 # lifestats
@@ -86,11 +86,33 @@ Posting `eventTypeId: "meal"` to `/events` is rejected on purpose.
 
 ## Worked examples
 
-**Log a meal.** Look up real nutrition first — don't invent numbers:
+**Log a meal.** Look up real nutrition first — don't invent numbers. **Always pass `userId`**:
+without it the search can't see the user's own custom foods or what they've logged before,
+and those are usually what they mean.
 
 ```bash
-curl -s "https://lifestats-pi.vercel.app/api/search-food?query=greek%20yogurt"
+curl -s "https://lifestats-pi.vercel.app/api/search-food?q=greek%20yogurt&userId=USER_ID"
 ```
+
+(No key needed on this route.) Results come in this order, so prefer the earliest match that
+fits what the user said:
+
+1. The user's **custom foods/meals** (`source` is `custom_USER_ID`). These are their own
+   recipes and labels, always current. Custom meals are often a whole batch (e.g. "5 serving")
+   — scale to what they actually ate.
+2. **Recent log matches** (`fromHistory: true`): what they logged before, with that portion.
+3. **FatSecret** results. Each row's nutrition is for its `servingSize` + `servingUnit`
+   (often "100 g" or "1 medium"). For other servings of a FatSecret food:
+
+   ```bash
+   curl -s "https://lifestats-pi.vercel.app/api/get-food-details?food_id=FDC_ID"
+   ```
+
+   `servings` lists every serving FatSecret has (e.g. "1 cup", "1 oz", "100 g"), each with
+   full nutrition. Pick the one matching how the user described the amount and scale from it.
+
+If the response has `"degraded": true`, FatSecret is down and only the user's own foods were
+searched — say so rather than claiming the food doesn't exist.
 
 Then post the one the user meant, scaling nutrition to the serving they actually ate:
 
@@ -162,11 +184,47 @@ curl -s -X DELETE "https://lifestats-pi.vercel.app/api/agent/events/EVENT_ID?use
 
 Event PATCH merges into existing `data`, so you can change one field without resending all.
 
+## Custom foods
+
+Custom foods are the user's own saved foods (a recipe, a label they typed in). They show up
+first in the app's search and in yours. Create one when the user asks to save a food, or
+when they log something FatSecret doesn't have and they'll eat again. Ask first rather than
+saving every one-off.
+
+```bash
+# List (optional ?q= filter)
+curl -s -H "X-API-Key: ${LIFESTATS_API_KEY:-foodtrack}" \
+  "https://lifestats-pi.vercel.app/api/agent/custom-foods?userId=USER_ID&q=protein%20bar"
+
+# Create: nutrition is for exactly servingSize servingUnit
+curl -s -X POST "https://lifestats-pi.vercel.app/api/agent/custom-foods" \
+  -H "X-API-Key: ${LIFESTATS_API_KEY:-foodtrack}" -H "Content-Type: application/json" \
+  -d '{
+    "userId": "USER_ID",
+    "foodName": "Homemade Protein Pancakes",
+    "brandName": "Homemade",
+    "servingSize": 3,
+    "servingUnit": "pancakes",
+    "nutrition": {"calories": 420, "protein": 35, "carbs": 40, "fat": 12, "fiber": 4}
+  }'
+
+# Edit: send only what changes; nutrition merges key by key
+curl -s -X PATCH "https://lifestats-pi.vercel.app/api/agent/custom-foods/FOOD_ID?userId=USER_ID" \
+  -H "X-API-Key: ${LIFESTATS_API_KEY:-foodtrack}" -H "Content-Type: application/json" \
+  -d '{"nutrition": {"calories": 400, "protein": 38}}'
+```
+
+`calories` is required on create; `nutrition` takes the same keys as meals. Editing a custom
+food doesn't change meals already logged from it. Those are snapshots, so fix them separately
+with a meal PATCH if the user wants. Custom *meals* (`isMeal: true`) are built from ingredients
+in the app; editing their nutrition here overrides the ingredient totals, so mention that.
+Deleting custom foods is app-only.
+
 ## What this API deliberately cannot do
 
-Creating users, defining new event types, and adding categories are app-UI operations. If
-the user wants a new thing to track, tell them to create the event type in the app first,
-then you can log to it.
+Creating users, defining new event types, adding categories, and deleting custom foods are
+app-UI operations. If the user wants a new thing to track, tell them to create the event type
+in the app first, then you can log to it.
 
 ## Behavior
 

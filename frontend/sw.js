@@ -1,5 +1,5 @@
 // Simple service worker for offline support
-const CACHE_NAME = 'lifestats-v20';
+const CACHE_NAME = 'lifestats-v21';
 const urlsToCache = [
     '/',
     '/index.html',

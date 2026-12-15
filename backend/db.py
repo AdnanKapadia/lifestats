@@ -505,6 +505,86 @@ def get_recent_meal_matches(user_id, query, limit=3):
     finally:
         conn.close()
 
+def get_food_index_recents(user_id, days=120, limit=200, half_life_days=14):
+    """
+    The user's distinct logged foods, for the client-side search index.
+
+    One entry per food name (case-insensitive), carrying the nutrition of the
+    most recent log of it, ranked by a usage score: each log counts
+    0.5 ** (age_days / half_life_days), so a food eaten daily outranks one eaten
+    once yesterday, and old habits fade out.
+    """
+    import time
+    now_ms = int(time.time() * 1000)
+    cutoff = now_ms - days * 24 * 60 * 60 * 1000
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT food_name, brand_name, timestamp,
+                COALESCE(serving_size, 1.0) AS serving_size,
+                COALESCE(serving_unit, '') AS serving_unit,
+                calories, protein, carbs, fat, cholesterol, sodium, fiber, sugar,
+                saturated_fat, trans_fat, polyunsaturated_fat, monounsaturated_fat,
+                added_sugar, vitamin_d, calcium, iron, potassium, vitamin_c
+            FROM meals
+            WHERE user_id = %s AND timestamp >= %s
+            ORDER BY timestamp DESC
+        """, (user_id, cutoff))
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+
+    day_ms = 24 * 60 * 60 * 1000
+    by_name = {}
+    for m in rows:  # newest first, so the first row seen per name is the latest
+        name = (m['food_name'] or '').strip()
+        if not name:
+            continue
+        key = name.lower()
+        weight = 0.5 ** (max(0, now_ms - m['timestamp']) / day_ms / half_life_days)
+        entry = by_name.get(key)
+        if entry:
+            entry['useScore'] += weight
+            entry['logCount'] += 1
+            continue
+        by_name[key] = {
+            'fdcId': None,
+            'description': name,
+            'brandName': m.get('brand_name'),
+            'servingSize': m['serving_size'],
+            'servingUnit': m['serving_unit'],
+            'preCalculated': True,
+            'calories': m['calories'],
+            'protein': m['protein'],
+            'carbs': m['carbs'],
+            'fat': m['fat'],
+            'cholesterol': m.get('cholesterol'),
+            'sodium': m.get('sodium'),
+            'fiber': m.get('fiber'),
+            'sugar': m.get('sugar'),
+            'saturatedFat': m.get('saturated_fat'),
+            'transFat': m.get('trans_fat'),
+            'polyunsaturatedFat': m.get('polyunsaturated_fat'),
+            'monounsaturatedFat': m.get('monounsaturated_fat'),
+            'addedSugar': m.get('added_sugar'),
+            'vitaminD': m.get('vitamin_d'),
+            'calcium': m.get('calcium'),
+            'iron': m.get('iron'),
+            'potassium': m.get('potassium'),
+            'vitaminC': m.get('vitamin_c'),
+            'fromHistory': True,
+            'lastLogged': m['timestamp'],
+            'logCount': 1,
+            'useScore': weight,
+        }
+
+    ranked = sorted(by_name.values(), key=lambda f: f['useScore'], reverse=True)
+    for f in ranked:
+        f['useScore'] = round(f['useScore'], 4)
+    return ranked[:limit]
+
+
 def add_meal(meal_data):
     conn = get_db_connection()
     try:

@@ -512,6 +512,16 @@ def agent_index():
              'params': ['userId'], 'description': 'Update a logged meal.'},
             {'method': 'DELETE', 'path': '/api/agent/meals/<mealId>',
              'params': ['userId'], 'description': 'Delete a logged meal.'},
+            {'method': 'GET', 'path': '/api/agent/custom-foods',
+             'params': ['userId', 'q (optional filter)'],
+             'description': "The user's custom foods and meals."},
+            {'method': 'POST', 'path': '/api/agent/custom-foods',
+             'body': ['userId', 'foodName', 'servingSize', 'servingUnit', 'nutrition (calories required)', 'brandName'],
+             'description': 'Create a custom food. Nutrition is per the stated serving. It appears in the app search.'},
+            {'method': 'PATCH', 'path': '/api/agent/custom-foods/<foodId>',
+             'params': ['userId'],
+             'body': ['foodName', 'brandName', 'servingSize', 'servingUnit', 'nutrition (merged per key)'],
+             'description': 'Edit a custom food. Only fields sent change.'},
             {'method': 'GET', 'path': '/api/agent/events',
              'params': ['userId', 'tz', 'eventTypeId', 'category', 'date | start+end | days', 'limit'],
              'description': 'Logged events in a window.'},
@@ -526,7 +536,10 @@ def agent_index():
         'notThroughThisApi': {
             'createUser': 'Users are created only by opening the app in a browser.',
             'createEventType': 'Define new event types or categories in the app UI.',
-            'foodLookup': 'Use the existing GET /api/search-food?query=... to find nutrition data before logging.'
+            'foodLookup': ('Use GET /api/search-food?q=...&userId=... (no key needed) to find nutrition '
+                           "before logging. Results: the user's custom foods first, then their recent "
+                           'log matches (fromHistory), then FatSecret. GET /api/get-food-details?food_id=... '
+                           'returns every serving FatSecret has for a food.')
         }
     })
 
@@ -811,6 +824,181 @@ def agent_delete_meal(meal_id):
         raise ApiError(f"Meal '{meal_id}' not found for this user", 404)
 
     return jsonify({'success': True, 'deleted': meal_id})
+
+
+# ============================================================================
+# CUSTOM FOOD ROUTES
+# ============================================================================
+# Custom foods live in the Supabase food_cache table (source = 'custom_<userId>'),
+# the same rows the app's "Custom" button creates, so anything made here shows
+# up in the app's food search and My Foods page.
+
+def _custom_food_payload(food):
+    """A stored custom food in the app's write shape (what supabase_client reads)."""
+    payload = {
+        'foodName': food.get('description'),
+        'brandName': food.get('brandName'),
+        'servingSize': food.get('servingSize'),
+        'servingUnit': food.get('servingUnit'),
+    }
+    for key in NUTRITION_KEYS:
+        payload[key] = food.get(key)
+    # Custom meals carry their ingredient list; keep it intact across edits.
+    if food.get('isMeal'):
+        payload['isMeal'] = True
+        payload['ingredients'] = food.get('ingredients') or []
+    return payload
+
+
+def _custom_food_view(food):
+    """A custom food as returned to callers: nutrition grouped like meals."""
+    return {
+        'id': food.get('fdcId'),
+        'foodName': food.get('description'),
+        'brandName': food.get('brandName'),
+        'servingSize': food.get('servingSize'),
+        'servingUnit': food.get('servingUnit'),
+        'isMeal': bool(food.get('isMeal')),
+        'nutrition': {k: food.get(k) for k in NUTRITION_KEYS if food.get(k) is not None},
+    }
+
+
+def _owned_custom_food(food_id, user_id):
+    import supabase_client
+    food = supabase_client.get_cached_food(food_id)
+    if not food or food.get('source') != f'custom_{user_id}':
+        raise ApiError(
+            f"Custom food '{food_id}' not found for this user",
+            404,
+            hint='List them with GET /api/agent/custom-foods?userId=...'
+        )
+    return food
+
+
+def _serving_fields(payload, required):
+    """Validate servingSize/servingUnit from a request body."""
+    out = {}
+    if 'servingSize' in payload or required:
+        try:
+            size = float(payload.get('servingSize'))
+        except (TypeError, ValueError):
+            raise ApiError(f"servingSize must be a number, got {payload.get('servingSize')!r}", 400)
+        if size <= 0:
+            raise ApiError('servingSize must be greater than 0', 400)
+        out['servingSize'] = size
+    if 'servingUnit' in payload or required:
+        unit = payload.get('servingUnit')
+        if not isinstance(unit, str) or not unit.strip():
+            raise ApiError('servingUnit must be a non-empty string, e.g. "g", "serving", "cup"', 400)
+        out['servingUnit'] = unit.strip()
+    return out
+
+
+@agent_api.route('/api/agent/custom-foods', methods=['GET'])
+@require_key
+def agent_list_custom_foods():
+    """The user's custom foods and meals, optionally filtered by ?q=."""
+    user_id = require_user()
+    import supabase_client
+    foods = supabase_client.list_custom_foods(user_id)
+
+    q = (request.args.get('q') or '').lower().split()
+    if q:
+        foods = [f for f in foods
+                 if all(t in f"{f.get('description', '')} {f.get('brandName') or ''}".lower() for t in q)]
+
+    return jsonify({
+        'userId': user_id,
+        'count': len(foods),
+        'customFoods': [_custom_food_view(f) for f in foods]
+    })
+
+
+@agent_api.route('/api/agent/custom-foods', methods=['POST'])
+@require_key
+def agent_create_custom_food():
+    """Create a custom food. Nutrition is per the stated serving."""
+    user_id = require_user()
+    payload = json_body()
+
+    food_name = (payload.get('foodName') or '').strip()
+    if not food_name:
+        raise ApiError('foodName required', 400)
+
+    nutrition = validate_nutrition(payload.get('nutrition'))
+    if 'calories' not in nutrition:
+        raise ApiError('nutrition.calories required', 400, allowedFields=NUTRITION_KEYS)
+
+    record = {
+        'userId': user_id,
+        'foodName': food_name,
+        'brandName': payload.get('brandName'),
+        **_serving_fields(payload, required=True),
+        **{k: nutrition.get(k) for k in NUTRITION_KEYS},
+    }
+    # The app's own form writes 0 for unset macros; match it so totals add up.
+    for key in ('protein', 'carbs', 'fat'):
+        if record[key] is None:
+            record[key] = 0
+    record['calories'] = int(round(record['calories']))  # integer column
+
+    import supabase_client
+    created = supabase_client.add_custom_food(record)
+    if not created:
+        raise ApiError('Failed to save custom food', 500)
+
+    food = supabase_client.get_cached_food(created['fdcId']) or created
+    return jsonify({'success': True, 'customFood': _custom_food_view(food)}), 201
+
+
+@agent_api.route('/api/agent/custom-foods/<food_id>', methods=['PATCH'])
+@require_key
+def agent_update_custom_food(food_id):
+    """
+    Update a custom food the user owns. Only the fields sent change; nutrition
+    merges key by key. The stored row is rewritten whole, so the current values
+    are read first and the edit is applied on top.
+    """
+    user_id = require_user()
+    payload = json_body()
+    existing = _owned_custom_food(food_id, user_id)
+
+    updates = {}
+    if 'foodName' in payload:
+        name = (payload.get('foodName') or '').strip()
+        if not name:
+            raise ApiError('foodName cannot be empty', 400)
+        updates['foodName'] = name
+    if 'brandName' in payload:
+        updates['brandName'] = payload.get('brandName')
+    updates.update(_serving_fields(payload, required=False))
+    if 'nutrition' in payload:
+        updates.update(validate_nutrition(payload['nutrition']))
+
+    if not updates:
+        raise ApiError(
+            'No recognized fields to update',
+            400,
+            allowedFields=['foodName', 'brandName', 'servingSize', 'servingUnit', 'nutrition']
+        )
+
+    record = _custom_food_payload(existing)
+    record.update(updates)
+    record['userId'] = user_id
+    if record.get('calories') is not None:
+        record['calories'] = int(round(float(record['calories'])))  # integer column
+
+    import supabase_client
+    if not supabase_client.update_custom_food(food_id, user_id, record):
+        raise ApiError(f"Custom food '{food_id}' was not updated", 400)
+
+    food = supabase_client.get_cached_food(food_id)
+    return jsonify({
+        'success': True,
+        'customFood': _custom_food_view(food),
+        'note': ('This is a custom meal built from ingredients; editing its nutrition '
+                 'directly overrides the ingredient totals.') if existing.get('isMeal') and 'nutrition' in payload else None
+    })
 
 
 # ============================================================================

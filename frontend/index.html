@@ -142,8 +142,9 @@
             border: 1px solid #3f3f46;
             border-radius: 12px;
             margin-top: 4px;
-            max-height: 300px;
+            max-height: min(55vh, 420px);
             overflow-y: auto;
+            overscroll-behavior: contain;
             z-index: 50;
             box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
             display: none;
@@ -173,6 +174,45 @@
             font-size: 0.85em;
             color: #a1a1aa;
             margin-top: 2px;
+        }
+
+        .search-section-title {
+            padding: 8px 16px 4px;
+            font-size: 0.72em;
+            font-weight: 600;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            color: #71717a;
+            background: #222225;
+            border-bottom: 1px solid #3f3f46;
+        }
+
+        .search-result-tag {
+            display: inline-block;
+            margin-left: 8px;
+            padding: 1px 6px;
+            border-radius: 6px;
+            font-size: 0.72em;
+            font-weight: 500;
+            vertical-align: middle;
+            color: #a5c8f0;
+            background: rgba(74, 144, 217, 0.18);
+        }
+
+        .search-result-footer {
+            padding: 12px 16px;
+            font-size: 0.85em;
+            color: #a1a1aa;
+        }
+
+        .search-result-warning {
+            color: #fbbf24;
+        }
+
+        .food-loading-note {
+            margin: -8px 0 12px;
+            font-size: 0.85em;
+            color: #a1a1aa;
         }
 
         /* Nutrition Grid */
@@ -1447,8 +1487,8 @@
                 </div>
 
                 <div class="form-group">
-                    <label for="foodSearch">Search Food (FatSecret)</label>
-                    <input type="search" id="foodSearch" placeholder="Type to search (e.g. 'Apple')" autocomplete="off">
+                    <label for="foodSearch">Search Food</label>
+                    <input type="search" id="foodSearch" placeholder="Your foods, recents, or FatSecret" autocomplete="off">
                     <div id="searchResults" class="search-results"></div>
                 </div>
 
@@ -1466,12 +1506,14 @@
                                 <input type="number" id="portionInput" placeholder="1" step="any" min="0">
                             </div>
                             <div style="flex: 1;">
-                                <label>Unit</label>
+                                <label for="servingSelect">Unit</label>
                                 <input type="text" id="unitInput" disabled
                                     style="background: rgba(24, 24, 27, 0.4); color: #71717a; cursor: not-allowed;">
+                                <select id="servingSelect" class="hidden"></select>
                             </div>
                         </div>
                     </div>
+                    <div id="foodLoadingNote" class="food-loading-note hidden">Loading serving sizes…</div>
 
                     <div class="form-group">
                         <label>Nutrition <button type="button" class="toggle-btn"
@@ -3722,166 +3764,498 @@
             fatInput.value = Number((window.refNutrition.fat * ratio).toFixed(1));
         });
 
-        // Search Debounce
-        let searchTimeout;
-        searchInput.addEventListener('input', (e) => {
-            clearTimeout(searchTimeout);
-            const query = e.target.value.trim();
+        // ===== Food search =====
+        // Custom foods and recently logged foods live in an on-device index
+        // (foodIndex) and are matched on every keystroke with no network call.
+        // Only FatSecret goes over the network. createFoodSearch wires one
+        // search box (the Log Food box and the meal-ingredient box both use it).
 
-            if (query.length < 2) {
-                searchResults.style.display = 'none';
-                return;
+        const NUTRIENT_KEYS = ['calories', 'protein', 'carbs', 'fat', 'cholesterol', 'sodium', 'fiber', 'sugar',
+            'saturatedFat', 'transFat', 'polyunsaturatedFat', 'monounsaturatedFat', 'addedSugar',
+            'vitaminD', 'calcium', 'iron', 'potassium', 'vitaminC'];
+
+        const normText = (s) => String(s ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+        // For matching: apostrophes dropped ("s'mores" ~ "smores"), other
+        // punctuation splits words ("pb&j" -> "pb j").
+        const normWords = (s) => String(s ?? '').toLowerCase().replace(/['’]/g, '')
+            .replace(/[^a-z0-9%.]+/g, ' ').trim();
+        const fmtAmount = (n) => {
+            const v = parseFloat(n);
+            return isNaN(v) ? '' : String(Number(v.toFixed(2)));
+        };
+
+        const foodIndex = {
+            custom: [],
+            recent: [],
+            loadedAt: 0,
+            _inflight: null,
+            _again: false,
+            _key: `lifestats_foodIndex_${storage.userId}`,
+            MAX_AGE_MS: 10 * 60 * 1000,
+
+            init() {
+                try {
+                    const saved = JSON.parse(localStorage.getItem(this._key) || 'null');
+                    if (saved) {
+                        this._apply(saved);
+                        this.loadedAt = saved.savedAt || 0;
+                    }
+                } catch (e) { /* storage unavailable or corrupt: the fetch below fills it */ }
+
+                this.refresh();
+                document.addEventListener('visibilitychange', () => {
+                    if (document.visibilityState === 'visible') this.refreshIfStale();
+                });
+                setInterval(() => {
+                    if (document.visibilityState === 'visible') this.refreshIfStale();
+                }, 60 * 1000);
+                // storage.js fires this after any change to meals or custom foods
+                window.addEventListener('lifestats:foods-changed', () => this.refresh());
+            },
+
+            refreshIfStale() {
+                if (Date.now() - this.loadedAt > this.MAX_AGE_MS) this.refresh();
+            },
+
+            refresh() {
+                // A change during a fetch may not be in its response; go again after.
+                if (this._inflight) { this._again = true; return this._inflight; }
+                this._inflight = fetch(`/api/food-search-index?userId=${encodeURIComponent(storage.userId)}`)
+                    .then(r => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
+                    .then(data => {
+                        this._apply(data);
+                        this.loadedAt = Date.now();
+                        try {
+                            localStorage.setItem(this._key, JSON.stringify({ ...data, savedAt: this.loadedAt }));
+                        } catch (e) { /* quota or private mode: memory copy still works */ }
+                    })
+                    .catch(err => console.warn('Food index refresh failed:', err))
+                    .finally(() => {
+                        this._inflight = null;
+                        if (this._again) { this._again = false; this.refresh(); }
+                    });
+                return this._inflight;
+            },
+
+            _apply(data) {
+                const custom = (data.customFoods || []).map(f => ({
+                    ...f, isCustom: true, fromIndex: true, preCalculated: true, useScore: 0
+                }));
+                const customByName = new Map(custom.map(f => [normText(f.description), f]));
+
+                // A logged meal is a snapshot taken at log time. When it came from a
+                // custom food, show the custom food (its current definition) and give
+                // it the log's usage instead, so edits to the food never look lost.
+                const recent = [];
+                for (const r of (data.recentFoods || [])) {
+                    const c = customByName.get(normText(r.description));
+                    if (c) {
+                        // Default to the portion last logged (e.g. "1 serving" of a
+                        // 5-serving batch meal), scaled from the current definition.
+                        // Only when the units agree; otherwise there is no ratio.
+                        const unit = (u) => normText(String(u ?? '').replace(/\(.*\)/, ''));
+                        const logged = parseFloat(r.servingSize);
+                        if (logged > 0 && parseFloat(c.servingSize) > 0
+                            && unit(r.servingUnit) === unit(c.servingUnit)) {
+                            c.defaultPortion = logged;
+                        }
+                        c.useScore += r.useScore || 0;
+                        c.lastLogged = Math.max(c.lastLogged || 0, r.lastLogged || 0);
+                        c.logCount = (c.logCount || 0) + (r.logCount || 0);
+                        continue;
+                    }
+                    recent.push({ ...r, fromIndex: true });
+                }
+                for (const f of custom.concat(recent)) {
+                    f._name = normWords(f.description);
+                    // Leading space so every word start is ' ' + word
+                    f._hay = ' ' + normWords(`${f.description} ${f.brandName || ''}`);
+                }
+                this.custom = custom;
+                this.recent = recent;
+            },
+
+            all() { return this.custom.concat(this.recent); },
+
+            // What to show before anything is typed: most-used first.
+            top(n) {
+                return this.all().filter(f => f.useScore > 0)
+                    .sort((a, b) => b.useScore - a.useScore).slice(0, n);
+            },
+
+            // Every typed word must start a word (in any order) of the name or
+            // brand, so "egg" finds "Egg Nog" but not "veggies". Whole-query name
+            // matches rank first, then usage.
+            match(query, n) {
+                const q = normWords(query);
+                const tokens = q.split(' ').filter(Boolean);
+                if (!tokens.length) return [];
+                const scored = [];
+                for (const f of this.all()) {
+                    if (!tokens.every(t => f._hay.includes(' ' + t))) continue;
+                    let score = f.useScore || 0;
+                    if (f._name === q) score += 1000;
+                    else if (f._name.startsWith(q)) score += 500;
+                    else if (tokens.every(t => (' ' + f._name).includes(' ' + t))) score += 200;
+                    if (f.isCustom) score += 1;
+                    scored.push([score, f]);
+                }
+                return scored.sort((a, b) => b[0] - a[0]).slice(0, n).map(x => x[1]);
+            }
+        };
+        foodIndex.init();
+
+        function foodTag(food) {
+            if (food.isMeal) return 'Meal';
+            if (food.isCustom) return 'My food';
+            if (food.fromHistory) return food.logCount > 1 ? `Logged ${food.logCount}×` : 'Recent';
+            return '';
+        }
+
+        // The portion a selection fills in: the last-logged amount for a custom
+        // food with history, otherwise the food's own serving.
+        function defaultPortionOf(food) {
+            return food.defaultPortion ?? (parseFloat(food.servingSize) || 1);
+        }
+
+        function foodDetailText(food) {
+            // Show exactly what tapping the row fills in.
+            const portion = defaultPortionOf(food);
+            const ratio = portion / (parseFloat(food.servingSize) || 1);
+            const parts = [`${Math.round((Number(food.calories) || 0) * ratio)} kcal`];
+            const size = fmtAmount(portion);
+            if (size || food.servingUnit) parts.push(`${size} ${food.servingUnit || ''}`.trim());
+            if (food.brandName && food.brandName !== 'Generic') parts.push(food.brandName);
+            return parts.join(' · ');
+        }
+
+        function createFoodSearch({ input, results, onSelect, recentsOnFocus = true, maxLocal = 8 }) {
+            let seq = 0;              // bumped whenever earlier remote responses become stale
+            let timer = null;
+            let controller = null;
+            let local = [];
+            let localTitle = '';
+            let remote = null;        // {status: 'loading'|'done'|'degraded'|'error', foods}
+            let items = [];           // row index -> food
+            let pressedKey = null;
+            let suppressFocusUntil = 0;
+
+            function cancelRemote() {
+                seq++;
+                clearTimeout(timer);
+                timer = null;
+                if (controller) { controller.abort(); controller = null; }
             }
 
-            // 1. Instant Local Search
-            performSearch(query, true);
+            function hide() {
+                results.style.display = 'none';
+                results.replaceChildren();
+                items = [];
+            }
 
-            // 2. Debounced Full Search (API)
-            searchTimeout = setTimeout(() => performSearch(query, false), 500);
+            function el(tag, className, text) {
+                const node = document.createElement(tag);
+                if (className) node.className = className;
+                if (text !== undefined) node.textContent = text;
+                return node;
+            }
+
+            function addRow(food) {
+                const idx = items.push(food) - 1;
+                const row = el('div', 'search-result-item');
+                row.dataset.idx = idx;
+                row.dataset.key = `${food.fdcId || ''}|${food.description}`;
+                const name = el('div', 'search-result-name', food.description);
+                const tag = foodTag(food);
+                if (tag) name.appendChild(el('span', 'search-result-tag', tag));
+                row.appendChild(name);
+                row.appendChild(el('div', 'search-result-details', foodDetailText(food)));
+                results.appendChild(row);
+            }
+
+            function draw() {
+                results.replaceChildren();
+                items = [];
+
+                if (local.length) {
+                    results.appendChild(el('div', 'search-section-title', localTitle));
+                    local.forEach(addRow);
+                }
+
+                let footer = null;
+                if (remote) {
+                    const localIds = new Set(local.map(f => f.fdcId).filter(Boolean));
+                    const localNames = new Set(local.map(f => normText(f.description)));
+                    const remoteFoods = remote.foods.filter(f =>
+                        !localIds.has(f.fdcId) && !localNames.has(normText(f.description)));
+
+                    if (remoteFoods.length) {
+                        results.appendChild(el('div', 'search-section-title',
+                            remote.status === 'degraded' ? 'Previously used (FatSecret)' : 'FatSecret'));
+                        remoteFoods.forEach(addRow);
+                    }
+
+                    if (remote.status === 'loading') {
+                        footer = el('div', 'search-result-footer', 'Searching FatSecret…');
+                    } else if (remote.status === 'degraded' || remote.status === 'error') {
+                        footer = el('div', 'search-result-footer search-result-warning',
+                            '⚠️ FatSecret is down right now. Showing only foods you already have.');
+                    } else if (!items.length) {
+                        footer = el('div', 'search-result-footer', 'No results found');
+                    }
+                }
+                if (footer) results.appendChild(footer);
+
+                results.style.display = results.childNodes.length ? 'block' : 'none';
+            }
+
+            function update() {
+                const q = input.value.trim();
+                cancelRemote();
+
+                if (q.length < 2) {
+                    remote = null;
+                    if (!q && recentsOnFocus && document.activeElement === input) {
+                        local = foodIndex.top(maxLocal);
+                        localTitle = 'Recent';
+                        draw();
+                    } else {
+                        hide();
+                    }
+                    return;
+                }
+
+                local = foodIndex.match(q, maxLocal);
+                localTitle = 'Your foods';
+                remote = { status: 'loading', foods: [] };
+                draw();
+
+                const mySeq = seq;
+                timer = setTimeout(async () => {
+                    controller = new AbortController();
+                    try {
+                        const resp = await fetch(`/api/search-food?scope=remote&q=${encodeURIComponent(q)}`,
+                            { signal: controller.signal });
+                        const data = await resp.json();
+                        if (mySeq !== seq) return;
+                        remote = resp.ok
+                            ? { status: data.degraded ? 'degraded' : 'done', foods: data.foods || [] }
+                            : { status: 'error', foods: [] };
+                    } catch (err) {
+                        if (err.name === 'AbortError' || mySeq !== seq) return;
+                        console.error('Food search error:', err);
+                        remote = { status: 'error', foods: [] };
+                    }
+                    controller = null;
+                    draw();
+                }, 300);
+            }
+
+            function choose(food) {
+                cancelRemote();
+                hide();
+                input.value = '';
+                // Don't let the focus/blur dance re-open the Recent list under the finger.
+                suppressFocusUntil = Date.now() + 800;
+                input.blur();
+                onSelect(food);
+            }
+
+            input.setAttribute('autocomplete', 'off');
+            input.addEventListener('input', update);
+            input.addEventListener('focus', () => {
+                if (Date.now() < suppressFocusUntil) return;
+                update();
+            });
+
+            // Keep focus in the input while tapping a row. Otherwise the tap blurs
+            // the input, the keyboard closes, the page reflows, and the click lands
+            // on whatever row slid under the finger.
+            results.addEventListener('mousedown', (e) => e.preventDefault());
+
+            // Remember which row the finger went down on. If the list re-rendered
+            // before the click (a FatSecret response arrived), the click may hit a
+            // different row; ignore it rather than log the wrong food.
+            results.addEventListener('pointerdown', (e) => {
+                pressedKey = e.target.closest('.search-result-item')?.dataset.key ?? null;
+            });
+            results.addEventListener('click', (e) => {
+                const row = e.target.closest('.search-result-item');
+                if (!row || row.dataset.idx === undefined) return;
+                if (pressedKey !== null && row.dataset.key !== pressedKey) return;
+                const food = items[Number(row.dataset.idx)];
+                if (food) choose(food);
+            });
+
+            document.addEventListener('click', (e) => {
+                if (!input.contains(e.target) && !results.contains(e.target)) {
+                    cancelRemote();
+                    hide();
+                }
+            });
+
+            return { close: () => { cancelRemote(); hide(); } };
+        }
+
+        // --- Servings ---
+        // A food's servings come from /api/get-food-details (FatSecret offers
+        // several: "1 medium", "1 cup", "100 g"...). The search row the user
+        // tapped is always the default, so the form shows the numbers they saw.
+
+        function toServing(food) {
+            const s = {
+                servingSize: parseFloat(food.servingSize) || 1,
+                servingUnit: food.servingUnit || 'serving'
+            };
+            for (const k of NUTRIENT_KEYS) {
+                s[k] = (food[k] === undefined || food[k] === '') ? null : food[k];
+            }
+            return s;
+        }
+
+        const unitKey = (u) => normText(u);
+        const unitBase = (u) => normText(String(u ?? '').replace(/\(.*\)/, ''));
+
+        function buildServingOptions(row, detailed) {
+            const options = (detailed?.servings?.length ? detailed.servings : (detailed ? [detailed] : []))
+                .map(toServing);
+            const rowSize = parseFloat(row.servingSize) || 1;
+
+            // 1. Exact: same amount and unit as the row.
+            let index = options.findIndex(s =>
+                Math.abs(s.servingSize - rowSize) < 1e-6 && unitKey(s.servingUnit) === unitKey(row.servingUnit));
+            let portion = index !== -1 ? options[index].servingSize : null;
+
+            // 2. Same unit, different amount ("1 cup" row vs "1/2 cup" serving): use
+            //    that serving with the row's amount.
+            if (index === -1) {
+                index = options.findIndex(s => unitBase(s.servingUnit) === unitBase(row.servingUnit));
+                if (index !== -1) portion = rowSize;
+            }
+
+            // 3. No match (or no details at all): the row itself is an option.
+            if (index === -1) {
+                options.unshift(toServing(row));
+                index = 0;
+                portion = rowSize;
+            }
+            return { options, index, portion };
+        }
+
+        // Main Log Food form state for the selected food
+        let servingOptions = [];
+        let selectSeq = 0;
+        const servingSelect = document.getElementById('servingSelect');
+        const foodSubmitBtn = document.querySelector('#foodForm button[type="submit"]');
+        const foodLoadingNote = document.getElementById('foodLoadingNote');
+
+        function scaleFormToPortion(portion) {
+            const ref = window.refNutrition;
+            if (!ref) return;
+            const ratio = ref.portion ? portion / ref.portion : 1;
+            calInput.value = Math.round((ref.calories || 0) * ratio);
+            protInput.value = Number(((ref.protein || 0) * ratio).toFixed(1));
+            carbInput.value = Number(((ref.carbs || 0) * ratio).toFixed(1));
+            fatInput.value = Number(((ref.fat || 0) * ratio).toFixed(1));
+        }
+
+        // Rebuild ALL of refNutrition from the chosen serving: submit scales the
+        // micronutrients by portion / refNutrition.portion, so a stale field
+        // would log another serving's sodium, fiber, etc.
+        function applyServing(serving, portion, brandName) {
+            const ref = { portion: serving.servingSize || 1, brandName };
+            for (const k of NUTRIENT_KEYS) ref[k] = serving[k];
+            window.refNutrition = ref;
+
+            const unitInput = document.getElementById('unitInput');
+            // 3 decimals: submit scales micronutrients by portion / ref.portion,
+            // so "0.67" for a 2/3-cup serving would skew them by 0.5%.
+            portionInput.value = String(Number((parseFloat(portion) || 0).toFixed(3)));
+            unitInput.value = serving.servingUnit || '';
+            scaleFormToPortion(portion);
+        }
+
+        function renderServingPicker(index) {
+            const unitInput = document.getElementById('unitInput');
+            if (servingOptions.length > 1) {
+                servingSelect.replaceChildren(...servingOptions.map((s, i) => {
+                    const opt = document.createElement('option');
+                    opt.value = i;
+                    opt.textContent = `${fmtAmount(s.servingSize)} ${s.servingUnit}`;
+                    return opt;
+                }));
+                servingSelect.value = String(index);
+                servingSelect.classList.remove('hidden');
+                unitInput.classList.add('hidden');
+            } else {
+                servingSelect.classList.add('hidden');
+                unitInput.classList.remove('hidden');
+            }
+        }
+
+        servingSelect.addEventListener('change', () => {
+            const serving = servingOptions[Number(servingSelect.value)];
+            if (!serving) return;
+            applyServing(serving, serving.servingSize, window.refNutrition?.brandName ?? null);
         });
 
-        // Perform Search
-        async function performSearch(query, localOnly = false) {
+        function setFoodLoading(on) {
+            foodLoadingNote.classList.toggle('hidden', !on);
+            foodSubmitBtn.disabled = on;
+        }
+
+        function resetServingState() {
+            servingOptions = [];
+            servingSelect.classList.add('hidden');
+            servingSelect.replaceChildren();
+            document.getElementById('unitInput').classList.remove('hidden');
+        }
+
+        async function fetchFoodDetails(food) {
             try {
-                let url = `/api/search-food?q=${encodeURIComponent(query)}&userId=${encodeURIComponent(storage.userId)}`;
-                if (localOnly) url += '&local_only=true';
-
-                const response = await fetch(url);
-                const data = await response.json();
-
-                if (data.foods && data.foods.length > 0) {
-                    renderSearchResults(data.foods);
-                } else if (!localOnly) {
-                    // Only show "no results" on full search
-                    searchResults.innerHTML = '<div class="search-result-item">No results found</div>';
-                    searchResults.style.display = 'block';
-                }
-            } catch (err) {
-                console.error('Search error:', err);
+                const resp = await fetch(`/api/get-food-details?food_id=${encodeURIComponent(food.fdcId)}`);
+                if (resp.ok) return await resp.json();
+            } catch (e) {
+                console.error('Failed to fetch food details', e);
             }
+            return null;
         }
 
-        // Render Search Results
-        function renderSearchResults(foods) {
-            searchResults.innerHTML = foods.map(food => {
-                const brand = food.brandName ? `• ${food.brandName}` : '';
-
-                // Calculate display calories
-                let calText = '';
-                if (food.preCalculated) {
-                    calText = `${food.calories} kcal (${food.servingSize} ${food.servingUnit})`;
-                } else if (food.servingSize && food.calories) {
-                    const calsPerServing = Math.round((food.calories / 100) * food.servingSize);
-                    calText = `${calsPerServing} kcal (${food.servingSize}${food.servingUnit || 'g'})`;
-                } else if (food.calories) {
-                    calText = `${food.calories} kcal (per 100g)`;
-                }
-
-                const recentTag = food.fromHistory ? `<span style="color: var(--accent, #4a90d9); font-size: 0.8em; margin-left: 6px;">• Recently logged</span>` : '';
-
-                return `
-                    <div class="search-result-item" onclick='selectFood(${JSON.stringify(food).replace(/'/g, "&#39;")})'>
-                        <div class="search-result-name">${escapeHtml(food.description)}${recentTag}</div>
-                        <div class="search-result-details">${calText} ${brand}</div>
-                    </div>
-                `;
-            }).join('');
-            searchResults.style.display = 'block';
-        }
-
-        // SelectFood
         async function selectFood(food) {
-            // Fetch detailed data if possible
-            if (food.fdcId) {
-                document.body.style.cursor = 'wait';
-                try {
-                    const resp = await fetch(`/api/get-food-details?food_id=${food.fdcId}`);
-                    if (resp.ok) {
-                        const detailed = await resp.json();
-                        // Use detailed data
-                        food = detailed;
-                    }
-                } catch (e) {
-                    console.error("Failed to fetch food details", e);
-                } finally {
-                    document.body.style.cursor = 'default';
-                }
-            }
-
+            const mySeq = ++selectSeq;
             foodNameInput.value = food.description;
 
-            // Calculate nutrition per serving if available
-            let multiplier = 1; // Default to 100g values
-
-            if (food.preCalculated) {
-                multiplier = 1;
-            } else if (food.servingSize) {
-                multiplier = food.servingSize / 100;
+            // Index entries (custom + recent) are already complete. FatSecret rows
+            // (and a just-created custom food) need their details.
+            let detailed = null;
+            const needsDetails = !!(food.fdcId && !food.fromIndex);
+            // Set for every selection: an instant selection must also clear the
+            // loading state left by a FatSecret selection it superseded.
+            setFoodLoading(needsDetails);
+            if (needsDetails) {
+                detailed = await fetchFoodDetails(food);
+                if (mySeq !== selectSeq) return;   // a newer selection won
+                setFoodLoading(false);
             }
 
-            // Auto-fill nutrition (per serving or per 100g)
-            const baseCals = Math.round((food.calories || 0) * multiplier);
-            const baseProt = Number(((food.protein || 0) * multiplier).toFixed(1));
-            const baseCarb = Number(((food.carbs || 0) * multiplier).toFixed(1));
-            const baseFat = Number(((food.fat || 0) * multiplier).toFixed(1));
+            const { options, index, portion } = food.fromIndex
+                ? { options: [toServing(food)], index: 0, portion: defaultPortionOf(food) }
+                : buildServingOptions(food, detailed);
+            servingOptions = options;
 
-            calInput.value = baseCals;
-            protInput.value = baseProt;
-            carbInput.value = baseCarb;
-            fatInput.value = baseFat;
+            const brand = detailed?.brandName ?? food.brandName;
+            applyServing(options[index], portion, (brand && brand !== 'Generic') ? brand : null);
+            renderServingPicker(index);
 
-            // Setup Portion Control
-            const portionSection = document.getElementById('portionSection');
-            const portionInput = document.getElementById('portionInput');
-            const unitInput = document.getElementById('unitInput');
-
-            // Use the parsed serving size from backend
-            const displayPortion = food.servingSize || 1;
-
-            portionInput.value = displayPortion;
-            unitInput.value = food.servingUnit || '';
-            portionSection.classList.remove('hidden');
-
-            // Store reference values for scaling
-            window.refNutrition = {
-                calories: baseCals,
-                protein: baseProt,
-                carbs: baseCarb,
-                fat: baseFat,
-                cholesterol: food.cholesterol,
-                sodium: food.sodium,
-                fiber: food.fiber,
-                sugar: food.sugar,
-                saturatedFat: food.saturatedFat,
-                transFat: food.transFat,
-                polyunsaturatedFat: food.polyunsaturatedFat,
-                monounsaturatedFat: food.monounsaturatedFat,
-                addedSugar: food.addedSugar,
-                vitaminD: food.vitaminD,
-                calcium: food.calcium,
-                iron: food.iron,
-                potassium: food.potassium,
-                vitaminC: food.vitaminC,
-                portion: displayPortion,
-                brandName: (food.brandName && food.brandName !== 'Generic') ? food.brandName : null
-            };
-
-            // Show nutrition section
+            document.getElementById('portionSection').classList.remove('hidden');
             nutritionInputs.classList.remove('hidden');
             toggleNutritionBtn.textContent = '(Hide)';
-
-            // Clear search
-            searchInput.value = '';
-            searchResults.style.display = 'none';
         }
 
-
-
-        // Close search when clicking outside
-        document.addEventListener('click', (e) => {
-            if (!searchInput.contains(e.target) && !searchResults.contains(e.target)) {
-                searchResults.style.display = 'none';
-            }
+        const mainFoodSearch = createFoodSearch({
+            input: searchInput,
+            results: searchResults,
+            onSelect: selectFood
         });
 
         // Handle form submission
@@ -4103,6 +4477,7 @@
                 document.getElementById('portionInput').value = '';
                 document.getElementById('unitInput').value = '';
                 window.refNutrition = null;
+                resetServingState();
 
                 nutritionInputs.classList.add('hidden');
                 toggleNutritionBtn.textContent = '(Show)';
@@ -4146,7 +4521,6 @@
         // Custom Food Modal Logic
         let customMealMode = 'simple'; // 'simple' or 'meal'
         let customMealIngredients = [];
-        let mealIngredientSearchTimeout;
         let editingCustomFoodId = null; // Set when editing an existing custom food/meal from the Me tab
 
         // --- My Foods & Meals (own page, opened from the Me tab) ---
@@ -4355,90 +4729,43 @@
         }
 
         // --- Meal Ingredient Search ---
+        // Same search component as the Log Food box (on-device index + FatSecret).
         const mealSearchInput = document.getElementById('mealIngredientSearch');
         const mealSearchResults = document.getElementById('mealSearchResults');
 
-        if (mealSearchInput) {
-            mealSearchInput.addEventListener('input', (e) => {
-                clearTimeout(mealIngredientSearchTimeout);
-                const query = e.target.value.trim();
-
-                if (query.length < 2) {
-                    mealSearchResults.style.display = 'none';
-                    return;
-                }
-
-                // 1. Instant Local Search
-                performMealIngredientSearch(query, true);
-
-                // 2. Debounced API Search
-                mealIngredientSearchTimeout = setTimeout(() => performMealIngredientSearch(query, false), 500);
+        if (mealSearchInput && mealSearchResults) {
+            createFoodSearch({
+                input: mealSearchInput,
+                results: mealSearchResults,
+                onSelect: addIngredientToMeal
             });
         }
 
-        async function performMealIngredientSearch(query, localOnly = false) {
-            try {
-                let url = `/api/search-food?q=${encodeURIComponent(query)}&userId=${encodeURIComponent(storage.userId)}`;
-                if (localOnly) url += '&local_only=true';
-
-                const response = await fetch(url);
-                const data = await response.json();
-
-                if (data.foods && data.foods.length > 0) {
-                    renderMealSearchResults(data.foods);
-                } else if (!localOnly) {
-                    mealSearchResults.innerHTML = '<div class="search-result-item">No results found</div>';
-                    mealSearchResults.style.display = 'block';
-                }
-            } catch (err) {
-                console.error('Ingredient search error:', err);
-            }
-        }
-
-        function renderMealSearchResults(foods) {
-            mealSearchResults.innerHTML = foods.map(food => {
-                const brand = food.brandName ? `• ${food.brandName}` : '';
-                let calText = `${food.calories} kcal`;
-                if (food.servingSize) calText += ` (${food.servingSize}${food.servingUnit || 'g'})`;
-
-                const recentTag = food.fromHistory ? `<span style="color: var(--accent, #4a90d9); font-size: 0.8em; margin-left: 6px;">• Recently logged</span>` : '';
-
-                return `
-                    <div class="search-result-item" onclick='addIngredientToMeal(${JSON.stringify(food).replace(/'/g, "&#39;")})'>
-                        <div class="search-result-name">${escapeHtml(food.description)}${recentTag}</div>
-                        <div class="search-result-details">${calText} ${brand}</div>
-                    </div>
-                `;
-            }).join('');
-            mealSearchResults.style.display = 'block';
-        }
-
         async function addIngredientToMeal(food) {
-            // Close search
-            mealSearchResults.style.display = 'none';
-            mealSearchInput.value = '';
-
-            // Fetch details if needed (same as main search)
-            if (food.fdcId) {
-                try {
-                    const resp = await fetch(`/api/get-food-details?food_id=${food.fdcId}`);
-                    if (resp.ok) food = await resp.json();
-                } catch (e) { console.error('Failed to get details', e); }
+            // Default to the serving shown on the row that was tapped, as in the
+            // Log Food form.
+            let serving, portion;
+            if (food.fdcId && !food.fromIndex) {
+                const detailed = await fetchFoodDetails(food);
+                const built = buildServingOptions(food, detailed);
+                serving = built.options[built.index];
+                portion = built.portion;
+            } else {
+                serving = toServing(food);
+                portion = defaultPortionOf(food);
             }
 
-            // Default qty
+            // Ingredients are saved inside the custom meal, so drop search-only
+            // fields (the servings list, index bookkeeping) before storing.
+            const { servings, _name, _hay, useScore, logCount, lastLogged, fromIndex, defaultPortion, ...base } = food;
+
             const newIngredient = {
-                ...food,
+                ...base,
+                ...serving,
                 uuid: 'ing-' + Date.now(),
-                userQty: food.servingSize || 100, // Default to base size
-                userUnit: food.servingUnit || 'g'
+                userQty: portion || serving.servingSize || 100,
+                userUnit: serving.servingUnit || 'g'
             };
-
-            // Normalize base values if preCalculated/servingSize missing (mostly for FatSecret raw)
-            if (!newIngredient.servingSize) {
-                // Assume values are per 100g if no serving size
-                newIngredient.basePer100g = true;
-            }
 
             customMealIngredients.push(newIngredient);
             renderMealIngredients();
@@ -4476,12 +4803,12 @@
                     <div class="ingredient-item">
                         <div class="ingredient-info">
                             <div class="ingredient-name">${escapeHtml(ing.description)}</div>
-                            <div class="ingredient-detail">${ing.calories} kcal / ${ing.servingSize || 100}${ing.servingUnit || 'g'} base</div>
+                            <div class="ingredient-detail">${Math.round(Number(ing.calories) || 0)} kcal / ${escapeHtml(fmtAmount(ing.servingSize || 100))} ${escapeHtml(ing.servingUnit || 'g')} base</div>
                         </div>
                         <div class="ingredient-controls">
                             <input type="number" class="ingredient-qty-input" value="${ing.userQty}" step="any"
                                 oninput="updateIngredientQty('${ing.uuid}', this.value)">
-                            <span style="font-size: 0.8em; color: #71717a;">${ing.servingUnit || 'g'}</span>
+                            <span style="font-size: 0.8em; color: #71717a;">${escapeHtml(ing.servingUnit || 'g')}</span>
                             <button class="ingredient-remove" onclick="removeIngredientFromMeal('${ing.uuid}')">&times;</button>
                         </div>
                     </div>

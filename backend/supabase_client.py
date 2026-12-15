@@ -48,6 +48,43 @@ def cache_results(query: str, results: dict):
     except Exception as e:
         print(f"Error saving to Supabase cache: {e}")
 
+def _row_to_food(row: dict) -> dict:
+    """Map a food_cache row (snake_case columns) to the frontend food dict."""
+    food_data = row.get('food_data') or {}
+    return {
+        'fdcId': row['food_id'],
+        'description': row['food_name'],
+        'brandName': row.get('brand'),
+        'source': row.get('source'),
+        'servingSize': row['serving_size'],
+        'servingUnit': row['serving_unit'],
+        'preCalculated': True,
+        'calories': row['calories'],
+        'protein': row['protein'],
+        'carbs': row['carbs'],
+        'fat': row['fat'],
+        'cholesterol': row.get('cholesterol'),
+        'sodium': row.get('sodium'),
+        'fiber': row.get('fiber'),
+        'sugar': row.get('sugar'),
+        'saturatedFat': row.get('saturated_fat'),
+        'transFat': row.get('trans_fat'),
+        'polyunsaturatedFat': row.get('polyunsaturated_fat'),
+        'monounsaturatedFat': row.get('monounsaturated_fat'),
+        'addedSugar': row.get('added_sugar'),
+        'vitaminD': row.get('vitamin_d'),
+        'calcium': row.get('calcium'),
+        'iron': row.get('iron'),
+        'potassium': row.get('potassium'),
+        'vitaminC': row.get('vitamin_c'),
+        'ingredients': food_data.get('ingredients'),
+        'isMeal': bool(food_data.get('isMeal')),
+        # Every serving FatSecret offers for this food (see get_food_details).
+        # Missing on rows cached before servings were stored.
+        'servings': food_data.get('servings'),
+    }
+
+
 def get_cached_food(food_id: str):
     """Retrieve detailed food data from Supabase cache by food_id."""
     if not supabase:
@@ -55,40 +92,26 @@ def get_cached_food(food_id: str):
     try:
         response = supabase.table("food_cache").select("*").eq("food_id", food_id).execute()
         if response.data and len(response.data) > 0:
-            row = response.data[0]
-            # Map snake_case columns back to camelCase dictionary
-            return {
-                'fdcId': row['food_id'],
-                'description': row['food_name'],
-                'brandName': row['brand'],
-                'source': row.get('source'),
-                'servingSize': row['serving_size'],
-                'servingUnit': row['serving_unit'],
-                'preCalculated': True,
-                'calories': row['calories'],
-                'protein': row['protein'],
-                'carbs': row['carbs'],
-                'fat': row['fat'],
-                'cholesterol': row['cholesterol'],
-                'sodium': row['sodium'],
-                'fiber': row['fiber'],
-                'sugar': row['sugar'],
-                'saturatedFat': row['saturated_fat'],
-                'transFat': row['trans_fat'],
-                'polyunsaturatedFat': row['polyunsaturated_fat'],
-                'monounsaturatedFat': row['monounsaturated_fat'],
-                'addedSugar': row['added_sugar'],
-                'vitaminD': row['vitamin_d'],
-                'calcium': row['calcium'],
-                'iron': row['iron'],
-                'potassium': row['potassium'],
-                'vitaminC': row['vitamin_c'],
-                'ingredients': (row.get('food_data') or {}).get('ingredients'),
-                'isMeal': bool((row.get('food_data') or {}).get('isMeal'))
-            }
+            return _row_to_food(response.data[0])
     except Exception as e:
         print(f"Error fetching cached food from Supabase: {e}")
     return None
+
+
+def get_cached_foods(food_ids) -> dict:
+    """Batch version of get_cached_food: {food_id: food} for ids that are cached.
+
+    One round trip instead of one per search result.
+    """
+    ids = [str(i) for i in food_ids if i]
+    if not supabase or not ids:
+        return {}
+    try:
+        response = supabase.table("food_cache").select("*").in_("food_id", ids).execute()
+        return {row['food_id']: _row_to_food(row) for row in (response.data or [])}
+    except Exception as e:
+        print(f"Error batch-fetching cached foods from Supabase: {e}")
+        return {}
 
 def cache_food(food_id: str, food_data: dict, brand: str = None, source: str = None):
     """Save detailed food data to Supabase cache."""
@@ -329,20 +352,28 @@ def delete_custom_food(food_id: str, user_id: str):
 
 def search_food_in_db(query: str, limit: int = 5):
     """
-    Search the food_cache table for foods matching the query.
-    Used to surface custom foods and previously cached items.
+    Search the food_cache table for previously cached (non-custom) foods.
+
+    Custom foods are excluded: they belong to one user each and are searched
+    separately by search_custom_foods, so without this filter every user's
+    custom foods leaked into everyone's results. Each word of the query must
+    appear somewhere in the name, so "chicken grilled" finds "Grilled Chicken".
     """
     if not supabase:
         return []
-        
+
+    tokens = [t for t in query.lower().split() if t]
+    if not tokens:
+        return []
+
     try:
-        # ILIKE query for case-insensitive matching on food_name
-        response = supabase.table("food_cache") \
-            .select("*") \
-            .ilike("food_name", f"%{query}%") \
-            .limit(limit) \
-            .execute()
-            
+        # Older FatSecret rows may have a NULL source, and NOT LIKE drops NULLs.
+        q = supabase.table("food_cache").select("*") \
+            .or_("source.is.null,source.not.like.custom*")
+        for token in tokens:
+            q = q.ilike("food_name", f"%{token}%")
+        response = q.order("food_name").limit(limit).execute()
+
         results = []
         if response.data:
             for row in response.data:
@@ -375,14 +406,12 @@ def search_custom_foods(user_id: str, query: str, limit: int = 10):
         return []
 
     source = f"custom_{user_id}"
+    tokens = [t for t in query.lower().split() if t]
     try:
-        response = supabase.table("food_cache") \
-            .select("*") \
-            .eq("source", source) \
-            .ilike("food_name", f"%{query}%") \
-            .order("food_name") \
-            .limit(limit) \
-            .execute()
+        q = supabase.table("food_cache").select("*").eq("source", source)
+        for token in tokens:
+            q = q.ilike("food_name", f"%{token}%")
+        response = q.order("food_name").limit(limit).execute()
 
         results = []
         for row in (response.data or []):

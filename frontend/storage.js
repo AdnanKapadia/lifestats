@@ -1,5 +1,13 @@
 // Storage layer - Communicates with Backend API
 class Storage {
+    // Tells the on-device food search index (index.html) to refresh, so a
+    // food just logged or a custom food just edited shows up in search.
+    notifyFoodsChanged() {
+        try {
+            window.dispatchEvent(new Event('lifestats:foods-changed'));
+        } catch (e) { /* no listener yet is fine */ }
+    }
+
     constructor() {
         this.userId = this.getUserId();
     }
@@ -40,7 +48,9 @@ class Storage {
             if (!response.ok) {
                 throw new Error('Failed to save meal');
             }
-            return await response.json();
+            const saved = await response.json();
+            this.notifyFoodsChanged();
+            return saved;
         } catch (error) {
             console.error('Error saving meal:', error);
             // Fallback? Or just alert. For now, alert.
@@ -85,6 +95,7 @@ class Storage {
             if (!response.ok) {
                 throw new Error('Failed to delete meal');
             }
+            this.notifyFoodsChanged();
             return true;
         } catch (error) {
             console.error('Error deleting meal:', error);
@@ -104,6 +115,7 @@ class Storage {
             if (!response.ok) {
                 throw new Error('Failed to update meal');
             }
+            this.notifyFoodsChanged();
             return true;
         } catch (error) {
             console.error('Error updating meal:', error);
@@ -129,7 +141,9 @@ class Storage {
                 const err = await response.json();
                 throw new Error(err.error || 'Failed to save custom food');
             }
-            return await response.json();
+            const saved = await response.json();
+            this.notifyFoodsChanged();
+            return saved;
         } catch (error) {
             console.error('Error saving custom food:', error);
             alert('Error saving custom food: ' + error.message);
@@ -167,7 +181,9 @@ class Storage {
                 const err = await response.json();
                 throw new Error(err.error || 'Failed to update custom food');
             }
-            return await response.json();
+            const updated = await response.json();
+            this.notifyFoodsChanged();
+            return updated;
         } catch (error) {
             console.error('Error updating custom food:', error);
             alert('Error updating custom food: ' + error.message);
@@ -184,6 +200,7 @@ class Storage {
             if (!response.ok) {
                 throw new Error('Failed to delete custom food');
             }
+            this.notifyFoodsChanged();
             return true;
         } catch (error) {
             console.error('Error deleting custom food:', error);

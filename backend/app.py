@@ -168,13 +168,114 @@ def normalize_food_data(food_id, food_name, brand_name, serving):
     }
 
 
+# FatSecret serving fields that hold an amount of a nutrient, so scale with size.
+_FS_NUTRIENT_KEYS = (
+    'calories', 'carbohydrate', 'protein', 'fat', 'saturated_fat',
+    'polyunsaturated_fat', 'monounsaturated_fat', 'trans_fat', 'cholesterol',
+    'sodium', 'potassium', 'fiber', 'sugar', 'added_sugars', 'vitamin_d',
+    'vitamin_a', 'vitamin_c', 'calcium', 'iron',
+)
+
+
+def build_servings(food_id, food_name, brand_name, raw_servings):
+    """Every serving FatSecret offers for a food, normalized, plus "100 g".
+
+    FatSecret returns servings as a list, or as a bare dict when there is only
+    one. Most generic foods include a "100 g" serving, but many don't, and the
+    search summary is often "Per 100g", so if a serving has a gram (or ml)
+    weight we add a scaled 100 g/ml option. That keeps the unit shown in the
+    search list available in the picker.
+    """
+    if isinstance(raw_servings, dict):
+        raw_servings = [raw_servings]
+    raw_servings = [s for s in (raw_servings or []) if isinstance(s, dict)]
+
+    servings = [normalize_food_data(food_id, food_name, brand_name, s) for s in raw_servings]
+
+    def has(size, unit):
+        return any(abs(float(s['servingSize']) - size) < 1e-6
+                   and str(s['servingUnit']).strip().lower() == unit for s in servings)
+
+    for metric in ('g', 'ml'):
+        if has(100.0, metric):
+            continue
+        base = None
+        for s in raw_servings:
+            try:
+                amount = float(s.get('metric_serving_amount') or 0)
+            except (TypeError, ValueError):
+                continue
+            if str(s.get('metric_serving_unit', '')).strip().lower() == metric and amount > 0:
+                base = (s, amount)
+                break
+        if not base:
+            continue
+        s, amount = base
+        factor = 100.0 / amount
+        scaled = {'serving_description': f'100 {metric}'}
+        for key in _FS_NUTRIENT_KEYS:
+            try:
+                if s.get(key) is not None:
+                    scaled[key] = float(s[key]) * factor
+            except (TypeError, ValueError):
+                pass
+        servings.append(normalize_food_data(food_id, food_name, brand_name, scaled))
+
+    return servings
+
+
+@app.route('/api/food-search-index', methods=['GET'])
+def food_search_index():
+    """Everything the client needs to search the user's own foods offline.
+
+    The frontend keeps this in memory (and localStorage) and filters it on
+    every keystroke, so custom foods and recently logged foods appear with no
+    network round trip; only FatSecret goes over the network. It refreshes on
+    load, when the app returns to the foreground, periodically, and after any
+    change to meals or custom foods.
+    """
+    user_id = request.args.get('userId')
+    if not user_id:
+        return jsonify({'error': 'userId required'}), 400
+
+    from supabase_client import list_custom_foods
+    from db import get_food_index_recents
+
+    try:
+        custom_foods = list_custom_foods(user_id)
+        for f in custom_foods:
+            f['preCalculated'] = True
+            f['source'] = f'custom_{user_id}'
+        recent_foods = get_food_index_recents(user_id)
+    except Exception as e:
+        print(f"Error building food search index: {e!r}")
+        return jsonify({'error': 'Failed to build search index'}), 500
+
+    # Drop null nutrients: the client treats missing as null, and this payload
+    # is stored in localStorage, so it is worth keeping small.
+    def compact(foods):
+        return [{k: v for k, v in f.items() if v is not None} for f in foods]
+
+    return jsonify({'customFoods': compact(custom_foods), 'recentFoods': compact(recent_foods)})
+
+
 @app.route('/api/search-food', methods=['GET'])
 def search_food():
-    """Search USDA FoodData Central database"""
-    query = request.args.get('q', '')
+    """Search the user's foods and FatSecret.
+
+    scope=remote returns FatSecret results only (the app searches custom and
+    recent foods on the device). Without it, results are the merged list the
+    remote API / skill expects: custom foods, recent log matches, cached foods,
+    then FatSecret.
+    """
+    # 'query' is accepted too: the skill and README document ?query=.
+    query = request.args.get('q') or request.args.get('query') or ''
 
     if not query or len(query) < 2:
         return jsonify({'foods': []})
+
+    if request.args.get('scope') == 'remote':
+        return _search_fatsecret_only(query)
 
     # Check Cache
     normalized_query = query.lower().strip()
@@ -211,63 +312,51 @@ def search_food():
                    and f.get('fdcId') not in custom_ids]
         return custom_results + recent_matches + deduped
 
-    # 1. Check Search Cache (FatSecret Results)
-    cached_data = supabase_client.get_cached_results(normalized_query)
-
-    # Check if local_only request (Optimization for instant results)
     local_only = request.args.get('local_only', 'false').lower() == 'true'
 
-    if local_only:
-        # For instant search, just return what we have locally + cached
-        # No need to merge complex logic, just dump what we have quickly
-        if cached_data:
-             local_ids = {f['fdcId'] for f in local_results}
-             filtered_cache = [f for f in cached_data.get('foods', []) if f.get('fdcId') not in local_ids]
-             return jsonify({'foods': prepend_recent(local_results + filtered_cache)})
-        return jsonify({'foods': prepend_recent(local_results)})
+    def merged(api_foods):
+        local_ids = {f['fdcId'] for f in local_results}
+        return prepend_recent(local_results + [f for f in api_foods if f.get('fdcId') not in local_ids])
 
+    if local_only:
+        # Instant pass from app builds that predate the on-device index: what
+        # we have locally plus any cached FatSecret results, no upstream call.
+        cached_data = supabase_client.get_cached_results(normalized_query)
+        return jsonify({'foods': merged(cached_data.get('foods', []) if cached_data else [])})
+
+    api_foods, error = fetch_fatsecret_foods(query)
+    if error:
+        # Serve what we have locally rather than a 500, and flag it so the UI
+        # can say the lookup service is down rather than "no such food".
+        return jsonify({'foods': prepend_recent(local_results), 'degraded': True})
+    return jsonify({'foods': merged(api_foods)})
+
+
+def fetch_fatsecret_foods(query):
+    """FatSecret search results for query, via search_cache when possible.
+
+    Returns (foods, error). error is None on success (foods may legitimately
+    be empty) or a short reason string when FatSecret could not be reached.
+    """
+    normalized_query = query.lower().strip()
+
+    cached_data = supabase_client.get_cached_results(normalized_query)
     if cached_data:
         print(f"Cache hit for: {normalized_query}")
-        # Merge: Local First + Cached Search Results
-        # deduplicate by ID if needed, but simplistic merge is often okay for now
-        # We filter out local results from cached_data if they are duplicates
-        local_ids = {f['fdcId'] for f in local_results}
-        filtered_cache = [f for f in cached_data.get('foods', []) if f.get('fdcId') not in local_ids]
-
-        return jsonify({'foods': prepend_recent(local_results + filtered_cache)})
-    
-    def degraded(reason):
-        """FatSecret is unreachable — serve what we already have locally.
-
-        Returning a 500 here would discard the custom foods, locally cached
-        foods and recent-log matches already gathered above, so a proxy outage
-        broke search even for foods logged many times before — which is most of
-        what actually gets searched. Those results are good enough to keep
-        logging meals through an outage.
-
-        'degraded' tells the UI these results are incomplete, so a missing food
-        reads as "the lookup service is down" rather than "this food doesn't
-        exist". Callers that ignore the flag still get a valid response.
-        """
-        print(f"FatSecret unavailable ({reason}); serving local results only")
-        return jsonify({
-            'foods': prepend_recent(local_results),
-            'degraded': True,
-        })
+        return cached_data.get('foods', []), None
 
     try:
         print(f"Cache miss for: {normalized_query}. Calling FatSecret API...")
-        # Call FatSecret Proxy
         response = requests.get(
             f'{FATSECRET_BASE_URL}/search',
             params={'query': query},
             headers=_fatsecret_headers(),
             timeout=5
         )
-        
+
         if response.status_code != 200:
             print(f"FatSecret API Error: {response.status_code} - {response.text}")
-            return degraded(f'http {response.status_code}')
+            return [], f'http {response.status_code}'
 
         data = response.json()
 
@@ -277,48 +366,41 @@ def search_food():
         # foods and gets cached as an empty result for this query forever.
         if isinstance(data, dict) and 'error' in data:
             print(f"FatSecret API Error body: {data['error']}")
-            return degraded(f"upstream error {data['error']}")
+            return [], f"upstream error {data['error']}"
 
-        # Parse FatSecret response
-        foods = []
-        fs_foods = data.get('foods', {}).get('food', [])
-        
+        fs_foods = (data.get('foods') or {}).get('food', [])
         # Handle case where single result is a dict, not list
         if isinstance(fs_foods, dict):
             fs_foods = [fs_foods]
-            
-        from supabase_client import get_cached_food, cache_food
-        
+
+        # Foods already fetched in detail are in food_cache; one batched lookup
+        # instead of one round trip per result.
+        cached_foods = supabase_client.get_cached_foods(
+            [f.get('food_id') for f in fs_foods])
+
+        foods = []
         for food in fs_foods:
             food_id = food.get('food_id')
-
-            food_name = food.get('food_name', '')
-            brand_name = food.get('brand_name')
-
-            # 1. Try Cache (Fastest)
-            # cache returns the normalized dict now
-            cached_food = get_cached_food(food_id) if food_id else None
-            
+            cached_food = cached_foods.get(str(food_id)) if food_id else None
             if cached_food:
+                # The servings list is fetched again on select; keep the
+                # cached search payload small.
+                cached_food = {k: v for k, v in cached_food.items() if k != 'servings'}
                 foods.append(cached_food)
                 continue
-            
-            # 2. Skip Detailed API Fetch during search
-            # We rely on cache (already checked above) or fallback (below)
-            # This optimizes performance and API usage.
 
-
-            # 3. Fallback: Parse description from search result (Lowest Fidelity)
-            # This happens if API failed or returned no serving data
+            # Not cached: parse the summary line ("Per 100g - Calories: ...").
+            # Selecting the food fetches full details; the app then defaults
+            # to the serving matching this row, so the numbers agree.
             description = food.get('food_description', '')
             nutrients = parse_fatsecret_food(description)
             serving_text = description.split(' - ')[0].replace('Per ', '')
             parsed_size, parsed_unit = parse_serving_size(serving_text)
-            
+
             foods.append({
                 'fdcId': food_id,
-                'description': food_name,
-                'brandName': brand_name or 'Generic',
+                'description': food.get('food_name', ''),
+                'brandName': food.get('brand_name') or 'Generic',
                 'servingSize': parsed_size,
                 'servingUnit': parsed_unit,
                 'preCalculated': True,
@@ -341,82 +423,110 @@ def search_food():
                 'potassium': None,
                 'vitaminC': None
             })
-        
-        result = {'foods': foods}
 
-        # Save to Cache (API results only, to keep cache clean).
         # Never cache an empty list: a genuine no-results query is cheap to
         # repeat, whereas caching the empty result of a silently failed call
         # would hide that food from search permanently.
         if foods:
-            supabase_client.cache_results(normalized_query, result)
-        
-        # Merge Local Results for Response
-        # We perform the same merge logic as the cache-hit case
-        local_ids = {f['fdcId'] for f in local_results}
-        filtered_api_foods = [f for f in foods if f.get('fdcId') not in local_ids]
+            supabase_client.cache_results(normalized_query, {'foods': foods})
 
-        return jsonify({'foods': prepend_recent(local_results + filtered_api_foods)})
-    
+        return foods, None
+
     except requests.RequestException as e:
         # Connection refused, DNS failure, or the 5s timeout above — the usual
         # shape of "the proxy host is down or unreachable".
         print(f"FatSecret request failed: {e}")
-        return degraded(f'request failed: {e}')
+        return [], f'request failed: {e}'
 
     except Exception as e:
-        # A parsing or caching bug rather than an outage. Still better to serve
-        # local results than nothing, but log it as distinct from the above so
-        # a real bug isn't mistaken for the proxy being down.
-        print(f"Unexpected error in search_food: {e!r}")
-        return degraded(f'unexpected error: {e!r}')
+        # A parsing or caching bug rather than an outage. Log it as distinct
+        # from the above so a real bug isn't mistaken for the proxy being down.
+        print(f"Unexpected error fetching FatSecret results: {e!r}")
+        return [], f'unexpected error: {e!r}'
 
-@app.route('/api/get-food-details', methods=['GET'])
-def get_food_details():
-    """Fetch detailed food data on demand."""
-    food_id = request.args.get('food_id')
-    if not food_id:
-        return jsonify({'error': 'food_id required'}), 400
-        
+
+def _search_fatsecret_only(query):
+    """scope=remote: FatSecret results only, for the app's on-device search.
+
+    When FatSecret is down, previously cached (non-custom) foods matching the
+    query are returned with degraded=True so logging keeps working through an
+    outage and the UI can say FatSecret is unavailable.
+    """
+    foods, error = fetch_fatsecret_foods(query)
+    if error:
+        from supabase_client import search_food_in_db
+        print(f"FatSecret unavailable ({error}); serving cached foods only")
+        return jsonify({'foods': search_food_in_db(query.lower().strip(), limit=10),
+                        'degraded': True})
+    return jsonify({'foods': foods})
+
+
+def _fetch_fatsecret_details(food_id):
+    """food.get via the proxy, normalized: (food dict with servings, None) or (None, error)."""
     try:
-        from supabase_client import get_cached_food, cache_food
-        
-        # 1. Check Cache
-        cached_food = get_cached_food(food_id)
-        if cached_food:
-            return jsonify(cached_food)
-            
-        # 2. Fetch from API
         response = requests.get(
             f'{FATSECRET_BASE_URL}/food',
             params={'food_id': food_id},
             headers=_fatsecret_headers(),
             timeout=5
         )
-        
         if response.status_code != 200:
-            return jsonify({'error': 'Failed to fetch details'}), response.status_code
-            
+            return None, f'http {response.status_code}'
         data = response.json()
-        
-        # 3. Normalize and Cache
-        raw_serving = data.get('food', {}).get('servings', {}).get('serving', {})
-        if isinstance(raw_serving, list):
-            raw_serving = raw_serving[0]
-            
-        if raw_serving:
-            food_name = data.get('food', {}).get('food_name', '')
-            brand_name = data.get('food', {}).get('brand_name')
-            
-            normalized_food = normalize_food_data(food_id, food_name, brand_name, raw_serving)
-            cache_food(food_id, normalized_food, source='fatsecret')
-            return jsonify(normalized_food)
-            
-        return jsonify({'error': 'No serving data found'}), 404
-        
+        if isinstance(data, dict) and 'error' in data:
+            return None, f"upstream error {data['error']}"
+
+        food = data.get('food') or {}
+        food_name = food.get('food_name', '')
+        brand_name = food.get('brand_name')
+        servings = build_servings(food_id, food_name, brand_name,
+                                  (food.get('servings') or {}).get('serving'))
+        if not servings:
+            return None, 'no serving data'
+
+        # Top-level fields stay the first serving, as before, for any caller
+        # that ignores 'servings'.
+        normalized = dict(servings[0])
+        normalized['servings'] = servings
+        return normalized, None
+    except requests.RequestException as e:
+        return None, f'request failed: {e}'
+
+
+@app.route('/api/get-food-details', methods=['GET'])
+def get_food_details():
+    """Fetch detailed food data on demand, including every available serving."""
+    food_id = request.args.get('food_id')
+    if not food_id:
+        return jsonify({'error': 'food_id required'}), 400
+
+    try:
+        from supabase_client import get_cached_food, cache_food
+
+        cached_food = get_cached_food(food_id)
+        # Custom foods have exactly one serving, their own. FatSecret rows
+        # cached before servings were stored are refetched once to upgrade them.
+        is_custom = str(food_id).startswith('custom_') or \
+            str((cached_food or {}).get('source') or '').startswith('custom')
+        if cached_food and (cached_food.get('servings') or is_custom):
+            return jsonify(cached_food)
+        if is_custom:
+            return jsonify({'error': 'Food not found'}), 404
+
+        normalized_food, error = _fetch_fatsecret_details(food_id)
+        if error:
+            print(f"Failed to fetch details for {food_id}: {error}")
+            if cached_food:
+                return jsonify(cached_food)  # single serving, but better than nothing
+            return jsonify({'error': 'Failed to fetch details'}), 502
+
+        cache_food(food_id, normalized_food, source='fatsecret')
+        return jsonify(normalized_food)
+
     except Exception as e:
-        print(f"Error fetching details for {food_id}: {e}")
+        print(f"Error fetching details for {food_id}: {e!r}")
         return jsonify({'error': str(e)}), 500
+
 
 @app.route('/api/add-custom-food', methods=['POST'])
 def add_custom_food_route():
